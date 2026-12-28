@@ -5,6 +5,7 @@ int failed = 0;
 
 failed += CheckMap();
 failed += CheckStepping();
+failed += CheckEvaluate();
 
 if (failed != 0)
 {
@@ -174,4 +175,259 @@ static int CheckStepping()
     }
 
     return 0;
+}
+
+static int CheckEvaluate()
+{
+    var cold = new DebugSession();
+    if (cold.TryEvaluate("A", out _, out string coldError) || coldError != "No program is launched")
+    {
+        Console.Error.WriteLine($"Missing program was '{coldError}'");
+        return 1;
+    }
+
+    string root = Path.Combine(Path.GetTempPath(), "gbldbg-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    try
+    {
+        string romPath = Path.Combine(root, "demo.gb");
+        File.WriteAllBytes(romPath, new byte[0x8000]);
+        File.WriteAllText(Path.Combine(root, "demo.sym"), "00:C000 Score\n00:0150 Main\n");
+
+        var session = new DebugSession();
+        if (!session.Launch(romPath, cwd: null, stopOnEntry: false, out string error))
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+
+        if (session.Emulator == null)
+        {
+            Console.Error.WriteLine("Launch did not create an emulator");
+            return 1;
+        }
+
+        session.Emulator.Write(0xC000, 0x42);
+        session.Emulator.Write(0xC001, 0x07);
+
+        if (!Eval(session, "A", out DebugValue a) || a.Result != "0x01" || a.MemoryReference != null)
+        {
+            Console.Error.WriteLine($"A was {a.Result} ref {a.MemoryReference}");
+            return 1;
+        }
+
+        if (!Eval(session, "hl", out DebugValue hl) || hl.Result != "0x014D" || hl.MemoryReference != "HL")
+        {
+            Console.Error.WriteLine($"hl was {hl.Result} ref {hl.MemoryReference}");
+            return 1;
+        }
+
+        if (!Eval(session, "$C000", out DebugValue abs) || abs.Result != "0x42 @ 0xC000" || abs.MemoryReference != "0xC000")
+        {
+            Console.Error.WriteLine($"$C000 was {abs.Result} ref {abs.MemoryReference}");
+            return 1;
+        }
+
+        if (!Eval(session, "$C000.w", out DebugValue word) || word.Result != "0x0742 @ 0xC000")
+        {
+            Console.Error.WriteLine($"$C000.w was {word.Result}");
+            return 1;
+        }
+
+        if (!Eval(session, "Score", out DebugValue score) || score.Result != "0x42 @ 0xC000" || score.MemoryReference != "0xC000")
+        {
+            Console.Error.WriteLine($"Score was {score.Result} ref {score.MemoryReference}");
+            return 1;
+        }
+
+        if (!Eval(session, "Score.w", out DebugValue scoreWord) || scoreWord.Result != "0x0742 @ 0xC000")
+        {
+            Console.Error.WriteLine($"Score.w was {scoreWord.Result}");
+            return 1;
+        }
+
+        if (!Eval(session, "Main", out DebugValue main) || main.Result != "0x0150" || main.MemoryReference != "0x0150")
+        {
+            Console.Error.WriteLine($"Main was {main.Result} ref {main.MemoryReference}");
+            return 1;
+        }
+
+        if (!Eval(session, "[HL]", out DebugValue atHl) || atHl.Result != "0x00 @ 0x014D")
+        {
+            Console.Error.WriteLine($"[HL] was {atHl.Result}");
+            return 1;
+        }
+
+        if (!Eval(session, "[Main]", out DebugValue atMain) || atMain.Result != "0x00 @ 0x0150")
+        {
+            Console.Error.WriteLine($"[Main] was {atMain.Result}");
+            return 1;
+        }
+
+        if (!Eval(session, "LY", out DebugValue ly) || ly.MemoryReference != "0xFF44" || !ly.Result.Contains("@ 0xFF44", StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine($"LY was {ly.Result} ref {ly.MemoryReference}");
+            return 1;
+        }
+
+        if (session.TryEvaluate("Foo", out _, out string unknown) || unknown != "Unknown name 'Foo'")
+        {
+            Console.Error.WriteLine($"Unknown name was '{unknown}'");
+            return 1;
+        }
+
+        if (session.TryEvaluate("if", out _, out string keyword) || keyword != "Unknown name 'if'")
+        {
+            Console.Error.WriteLine($"Keyword hover was '{keyword}'");
+            return 1;
+        }
+
+        if (session.TryEvaluate("A.w", out _, out _))
+        {
+            Console.Error.WriteLine("A.w succeeded");
+            return 1;
+        }
+
+        if (session.TryEvaluate("  ", out _, out string empty) || empty != "Expression is empty")
+        {
+            Console.Error.WriteLine($"Empty expression was '{empty}'");
+            return 1;
+        }
+
+        DebugVariable? scoreVar = null;
+        foreach (DebugVariable variable in session.DataSymbols())
+        {
+            if (variable.Name == "Main")
+            {
+                Console.Error.WriteLine("DataSymbols included Main");
+                return 1;
+            }
+
+            if (variable.Name == "Score")
+            {
+                scoreVar = variable;
+            }
+        }
+
+        if (scoreVar is not DebugVariable scoreSymbol || scoreSymbol.Value != "0x42" || scoreSymbol.MemoryReference != "0xC000")
+        {
+            Console.Error.WriteLine($"DataSymbols Score was {scoreVar?.Value} ref {scoreVar?.MemoryReference}");
+            return 1;
+        }
+
+        IReadOnlyList<DebugVariable> hardware = session.Hardware();
+        if (hardware.Count != HardwareRegisters.Registers.Count)
+        {
+            Console.Error.WriteLine($"Hardware listed {hardware.Count} registers");
+            return 1;
+        }
+
+        DebugVariable? lyListed = null;
+        DebugVariable? joyp = null;
+        ushort previous = 0;
+        bool firstHardware = true;
+        foreach (DebugVariable variable in hardware)
+        {
+            if (!ushort.TryParse(variable.MemoryReference?.Replace("0x", "", StringComparison.Ordinal), System.Globalization.NumberStyles.HexNumber, null, out ushort mapped))
+            {
+                Console.Error.WriteLine($"Hardware {variable.Name} had ref {variable.MemoryReference}");
+                return 1;
+            }
+
+            if (!firstHardware && mapped < previous)
+            {
+                Console.Error.WriteLine($"Hardware was not sorted at {variable.Name}");
+                return 1;
+            }
+
+            firstHardware = false;
+            previous = mapped;
+            if (variable.Name == "LY")
+            {
+                lyListed = variable;
+            }
+
+            if (variable.Name == "JOYP")
+            {
+                joyp = variable;
+            }
+        }
+
+        if (lyListed is not DebugVariable lyReg || lyReg.MemoryReference != "0xFF44" || lyReg.Value != $"0x{session.Emulator.Read(0xFF44):X2}")
+        {
+            Console.Error.WriteLine($"Hardware LY was {lyListed?.Value} ref {lyListed?.MemoryReference}");
+            return 1;
+        }
+
+        if (joyp is not DebugVariable joypReg || joypReg.MemoryReference != "0xFF00")
+        {
+            Console.Error.WriteLine($"Hardware JOYP was {joyp?.Value} ref {joyp?.MemoryReference}");
+            return 1;
+        }
+
+        DebugVariable hlReg = default;
+        bool sawHl = false;
+        foreach (DebugVariable variable in session.Registers())
+        {
+            if (variable.Name == "HL")
+            {
+                hlReg = variable;
+                sawHl = true;
+            }
+
+            if (variable.Name == "AF" && variable.MemoryReference != null)
+            {
+                Console.Error.WriteLine("AF had a memory reference");
+                return 1;
+            }
+        }
+
+        if (!sawHl || hlReg.MemoryReference != "HL")
+        {
+            Console.Error.WriteLine($"Register HL ref was {hlReg.MemoryReference}");
+            return 1;
+        }
+
+        if (!session.TryReadMemory("0xC000", 0, 2, out byte[] bytes, out int unreadable, out ushort address, out string readError)
+            || readError.Length != 0
+            || unreadable != 0
+            || address != 0xC000
+            || bytes.Length != 2
+            || bytes[0] != 0x42
+            || bytes[1] != 0x07)
+        {
+            Console.Error.WriteLine($"Read 0xC000 failed ({readError}) unread {unreadable} addr {address:X4}");
+            return 1;
+        }
+
+        if (!session.TryReadMemory("HL", 0, 1, out byte[] hlByte, out int hlUnread, out ushort hlAddress, out _)
+            || hlUnread != 0
+            || hlByte.Length != 1
+            || hlAddress != 0x014D
+            || hlByte[0] != session.Emulator.Read(0x014D))
+        {
+            Console.Error.WriteLine("Read HL did not return the byte at HL");
+            return 1;
+        }
+
+        if (!session.TryReadMemory("0xFFFE", 0, 4, out byte[] tail, out int tailUnread, out ushort tailAddress, out _)
+            || tail.Length != 2
+            || tailUnread != 2
+            || tailAddress != 0xFFFE)
+        {
+            Console.Error.WriteLine($"Read 0xFFFE length {tail.Length} unread {tailUnread} addr {tailAddress:X4}");
+            return 1;
+        }
+
+        return 0;
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+
+    static bool Eval(DebugSession session, string expression, out DebugValue value)
+    {
+        return session.TryEvaluate(expression, out value, out _);
+    }
 }

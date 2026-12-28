@@ -14,6 +14,8 @@ public sealed class DapAdapter
 
     public bool ExitRequested { get; private set; }
 
+    public bool Busy { get; private set; }
+
     public Emulator? Emulator => _session.Emulator;
 
     public List<JsonObject> Handle(JsonObject request, Func<bool> interrupt)
@@ -42,6 +44,10 @@ public sealed class DapAdapter
             return Scopes(requestSeq);
             case "variables":
             return Variables(requestSeq, args);
+            case "evaluate":
+            return Evaluate(requestSeq, args);
+            case "readMemory":
+            return ReadMemory(requestSeq, args);
             case "source":
             return Source(requestSeq, args);
             case "gblFrame":
@@ -79,6 +85,8 @@ public sealed class DapAdapter
         {
             ["supportsConfigurationDoneRequest"] = true,
             ["supportsTerminateRequest"] = true,
+            ["supportsEvaluateForHovers"] = true,
+            ["supportsReadMemoryRequest"] = true,
         };
         return [Ok(requestSeq, "initialize", body), Event("initialized")];
     }
@@ -135,7 +143,17 @@ public sealed class DapAdapter
             return messages;
         }
 
-        StopReason reason = _session.Continue(interrupt);
+        Busy = true;
+        StopReason reason;
+        try
+        {
+            reason = _session.Continue(interrupt);
+        }
+        finally
+        {
+            Busy = false;
+        }
+
         messages.Add(Stopped(reason));
         return messages;
     }
@@ -233,6 +251,26 @@ public sealed class DapAdapter
                 ["expensive"] = false,
             },
         };
+        if (_session.DataSymbols().Count > 0)
+        {
+            scopes.Add(new JsonObject
+            {
+                ["name"] = "Symbols",
+                ["variablesReference"] = 2,
+                ["expensive"] = false,
+            });
+        }
+
+        if (_session.Hardware().Count > 0)
+        {
+            scopes.Add(new JsonObject
+            {
+                ["name"] = "Hardware",
+                ["variablesReference"] = 3,
+                ["expensive"] = false,
+            });
+        }
+
         return [Ok(requestSeq, "scopes", new JsonObject { ["scopes"] = scopes })];
     }
 
@@ -244,21 +282,94 @@ public sealed class DapAdapter
             reference = parsed;
         }
 
-        var variables = new JsonArray();
-        if (reference == 1)
+        IReadOnlyList<DebugVariable> source = reference switch
         {
-            foreach (DebugVariable variable in _session.Registers())
-            {
-                variables.Add(new JsonObject
-                {
-                    ["name"] = variable.Name,
-                    ["value"] = variable.Value,
-                    ["variablesReference"] = 0,
-                });
-            }
+            1 => _session.Registers(),
+            2 => _session.DataSymbols(),
+            3 => _session.Hardware(),
+            _ => [],
+        };
+        var variables = new JsonArray();
+        foreach (DebugVariable variable in source)
+        {
+            variables.Add(VariableJson(variable));
         }
 
         return [Ok(requestSeq, "variables", new JsonObject { ["variables"] = variables })];
+    }
+
+    List<JsonObject> Evaluate(int requestSeq, JsonObject args)
+    {
+        string? expression = args["expression"]?.GetValue<string>();
+        if (!_session.TryEvaluate(expression, out DebugValue value, out string error))
+        {
+            return [Fail(requestSeq, "evaluate", error)];
+        }
+
+        var body = new JsonObject
+        {
+            ["result"] = value.Result,
+            ["variablesReference"] = 0,
+        };
+        if (value.MemoryReference != null)
+        {
+            body["memoryReference"] = value.MemoryReference;
+        }
+
+        return [Ok(requestSeq, "evaluate", body)];
+    }
+
+    List<JsonObject> ReadMemory(int requestSeq, JsonObject args)
+    {
+        string? reference = args["memoryReference"]?.GetValue<string>();
+        int offset = 0;
+        if (args["offset"] is JsonValue offsetValue && offsetValue.TryGetValue(out int parsedOffset))
+        {
+            offset = parsedOffset;
+        }
+
+        int count = 0;
+        if (args["count"] is JsonValue countValue && countValue.TryGetValue(out int parsedCount))
+        {
+            count = parsedCount;
+        }
+
+        if (!_session.TryReadMemory(reference, offset, count, out byte[] data, out int unreadable, out ushort address, out string error))
+        {
+            return [Fail(requestSeq, "readMemory", error)];
+        }
+
+        var body = new JsonObject
+        {
+            ["address"] = $"0x{address:X4}",
+        };
+        if (data.Length > 0)
+        {
+            body["data"] = Convert.ToBase64String(data);
+        }
+
+        if (unreadable > 0)
+        {
+            body["unreadableBytes"] = unreadable;
+        }
+
+        return [Ok(requestSeq, "readMemory", body)];
+    }
+
+    static JsonObject VariableJson(DebugVariable variable)
+    {
+        var entry = new JsonObject
+        {
+            ["name"] = variable.Name,
+            ["value"] = variable.Value,
+            ["variablesReference"] = 0,
+        };
+        if (variable.MemoryReference != null)
+        {
+            entry["memoryReference"] = variable.MemoryReference;
+        }
+
+        return entry;
     }
 
     List<JsonObject> Source(int requestSeq, JsonObject args)
@@ -308,7 +419,16 @@ public sealed class DapAdapter
             return [Ok(requestSeq, command), Stopped(StopReason.Pause)];
         }
 
-        StopReason reason = run();
+        Busy = true;
+        StopReason reason;
+        try
+        {
+            reason = run();
+        }
+        finally
+        {
+            Busy = false;
+        }
         JsonObject? body = command == "continue"
             ? new JsonObject { ["allThreadsContinued"] = true }
             : null;

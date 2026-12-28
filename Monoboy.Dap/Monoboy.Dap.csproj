@@ -9,6 +9,7 @@
 
     <ItemGroup>
         <ProjectReference Include="..\Monoboy.Debug\Monoboy.Debug.csproj" />
+        <ProjectReference Include="..\Monoboy.Desktop\Monoboy.Desktop.csproj" />
     </ItemGroup>
 
     <ItemGroup>

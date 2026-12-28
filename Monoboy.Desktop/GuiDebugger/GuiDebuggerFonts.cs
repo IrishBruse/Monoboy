@@ -15,6 +15,8 @@ static class GuiDebuggerFonts
 
     static GCHandle _codiconDataHandle;
     static byte[]? _codiconBytes;
+    static GCHandle _codiconRangesHandle;
+    static ushort[]? _codiconRanges;
 
     public static ImFontPtr CodiconFont { get; private set; }
 
@@ -44,25 +46,31 @@ static class GuiDebuggerFonts
             _codiconDataHandle.Free();
         }
 
+        if (_codiconRangesHandle.IsAllocated)
+        {
+            _codiconRangesHandle.Free();
+        }
+
         _codiconDataHandle = GCHandle.Alloc(_codiconBytes, GCHandleType.Pinned);
-        ushort[] ranges = [0xEA00, 0xED00, 0];
+        _codiconRanges = [0xEA00, 0xED00, 0];
+        _codiconRangesHandle = GCHandle.Alloc(_codiconRanges, GCHandleType.Pinned);
 
         unsafe
         {
             ImFontConfigPtr fontConfig = ImGuiNative.ImFontConfig_ImFontConfig();
             fontConfig.GlyphMinAdvanceX = CodiconSizePx;
             fontConfig.PixelSnapH = true;
+            // The bytes stay pinned for the atlas lifetime. ImGui must not free them.
+            fontConfig.FontDataOwnedByAtlas = false;
 
-            fixed (ushort* rangePtr = &ranges[0])
-            {
-                CodiconFont = io.Fonts.AddFontFromMemoryTTF(
-                    _codiconDataHandle.AddrOfPinnedObject(),
-                    _codiconBytes.Length,
-                    CodiconSizePx,
-                    fontConfig,
-                    (IntPtr)rangePtr);
-                HasCodiconFont = true;
-            }
+            CodiconFont = io.Fonts.AddFontFromMemoryTTF(
+                _codiconDataHandle.AddrOfPinnedObject(),
+                _codiconBytes.Length,
+                CodiconSizePx,
+                fontConfig,
+                _codiconRangesHandle.AddrOfPinnedObject());
+            HasCodiconFont = true;
+            ImGuiNative.ImFontConfig_destroy(fontConfig);
         }
     }
 

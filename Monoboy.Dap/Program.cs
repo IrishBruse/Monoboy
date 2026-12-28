@@ -46,7 +46,7 @@ static class DapServer
                     break;
                 }
 
-                ScreenWindow.Pump(adapter.Emulator);
+                ScreenWindow.Pump(adapter.Emulator, adapter.Busy);
                 continue;
             }
 
@@ -59,7 +59,7 @@ static class DapServer
             if (adapter.Emulator != null)
             {
                 ScreenWindow.EnsureOpen();
-                ScreenWindow.Pump(adapter.Emulator);
+                ScreenWindow.Pump(adapter.Emulator, adapter.Busy);
             }
         }
 
@@ -128,7 +128,7 @@ static class DapServer
             deferred.Enqueue(next);
         }
 
-        ScreenWindow.Pump(adapter.Emulator);
+        ScreenWindow.Pump(adapter.Emulator, adapter.Busy);
         return false;
     }
 

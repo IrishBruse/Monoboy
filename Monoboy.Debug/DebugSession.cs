@@ -10,6 +10,7 @@ public sealed class DebugSession
     readonly Dictionary<int, HashSet<ushort>> _byFile = new();
     readonly HashSet<ushort> _addresses = new();
     GblDebugMap? _map;
+    DebugSymbolTable _symbols = DebugSymbolTable.Empty;
 
     public bool IsLaunched => Emulator != null;
 
@@ -24,6 +25,7 @@ public sealed class DebugSession
         Log = "";
         Emulator = null;
         _map = null;
+        _symbols = DebugSymbolTable.Empty;
         _byFile.Clear();
         _addresses.Clear();
         StopOnEntry = stopOnEntry;
@@ -46,6 +48,7 @@ public sealed class DebugSession
 
         Emulator = emulator;
         _map = GblDebugMap.TryLoadForRom(romPath);
+        _symbols = DebugSymbolTable.LoadForRom(romPath);
         if (stopOnEntry && _map != null && _map.PointCount > 0)
         {
             GblStatementStepper.BreakAtEntry(emulator, _map);
@@ -173,14 +176,142 @@ public sealed class DebugSession
             new DebugVariable("H", Hex(state.H)),
             new DebugVariable("L", Hex(state.L)),
             new DebugVariable("AF", Hex(state.AF)),
-            new DebugVariable("BC", Hex(state.BC)),
-            new DebugVariable("DE", Hex(state.DE)),
-            new DebugVariable("HL", Hex(state.HL)),
-            new DebugVariable("PC", Hex(state.PC)),
-            new DebugVariable("SP", Hex(state.SP)),
+            new DebugVariable("BC", Hex(state.BC), "BC"),
+            new DebugVariable("DE", Hex(state.DE), "DE"),
+            new DebugVariable("HL", Hex(state.HL), "HL"),
+            new DebugVariable("PC", Hex(state.PC), "PC"),
+            new DebugVariable("SP", Hex(state.SP), "SP"),
             new DebugVariable("IME", state.Ime ? "true" : "false"),
             new DebugVariable("Halted", state.Halted ? "true" : "false"),
         ];
+    }
+
+    public IReadOnlyList<DebugVariable> DataSymbols()
+    {
+        if (Emulator == null)
+        {
+            return [];
+        }
+
+        var found = new List<(ushort Address, string Name)>();
+        foreach ((ushort address, string name) in _symbols.Entries)
+        {
+            if (address >= 0x8000)
+            {
+                found.Add((address, name));
+            }
+        }
+
+        found.Sort((left, right) =>
+        {
+            int byAddress = left.Address.CompareTo(right.Address);
+            if (byAddress != 0)
+            {
+                return byAddress;
+            }
+
+            return string.CompareOrdinal(left.Name, right.Name);
+        });
+
+        var variables = new List<DebugVariable>(found.Count);
+        foreach ((ushort address, string name) in found)
+        {
+            variables.Add(new DebugVariable(name, Hex(Emulator.Read(address)), Hex(address)));
+        }
+
+        return variables;
+    }
+
+    public IReadOnlyList<DebugVariable> Hardware()
+    {
+        if (Emulator == null)
+        {
+            return [];
+        }
+
+        var found = new List<(ushort Address, string Name)>(HardwareRegisters.Registers.Count);
+        foreach ((string name, ushort address) in HardwareRegisters.Registers)
+        {
+            found.Add((address, name));
+        }
+
+        found.Sort((left, right) =>
+        {
+            int byAddress = left.Address.CompareTo(right.Address);
+            if (byAddress != 0)
+            {
+                return byAddress;
+            }
+
+            return string.CompareOrdinal(left.Name, right.Name);
+        });
+
+        var variables = new List<DebugVariable>(found.Count);
+        foreach ((ushort address, string name) in found)
+        {
+            variables.Add(new DebugVariable(name, Hex(Emulator.Read(address)), Hex(address)));
+        }
+
+        return variables;
+    }
+
+    public bool TryEvaluate(string? expression, out DebugValue value, out string error)
+    {
+        if (Emulator == null)
+        {
+            value = default;
+            error = "No program is launched";
+            return false;
+        }
+
+        return DebugExpression.TryEvaluate(Emulator, _symbols, expression, out value, out error);
+    }
+
+    public bool TryReadMemory(string? reference, int offset, int count, out byte[] data, out int unreadable, out ushort address, out string error)
+    {
+        data = [];
+        unreadable = 0;
+        address = 0;
+        if (Emulator == null)
+        {
+            error = "No program is launched";
+            return false;
+        }
+
+        if (count < 0)
+        {
+            error = "Count is negative";
+            return false;
+        }
+
+        if (!DebugExpression.TryResolveAddress(Emulator, _symbols, reference, out ushort baseAddress, out error))
+        {
+            return false;
+        }
+
+        long start = (long)baseAddress + offset;
+        if (start < 0 || start > 0xFFFF)
+        {
+            error = "Address is out of range";
+            return false;
+        }
+
+        if (count > 65536)
+        {
+            count = 65536;
+        }
+
+        int readable = Math.Min(count, 0x10000 - (int)start);
+        unreadable = count - readable;
+        data = new byte[readable];
+        for (int i = 0; i < readable; i++)
+        {
+            data[i] = Emulator.Read((ushort)(start + i));
+        }
+
+        address = (ushort)start;
+        error = "";
+        return true;
     }
 
     public bool TryGetFrame(out int width, out int height, out string rgbaBase64)
@@ -347,7 +478,9 @@ public enum StopReason
 
 public readonly record struct LineBreakpoint(bool Verified, int Line);
 
-public readonly record struct DebugVariable(string Name, string Value);
+public readonly record struct DebugValue(string Result, string? MemoryReference);
+
+public readonly record struct DebugVariable(string Name, string Value, string? MemoryReference = null);
 
 public sealed class SourceFrame
 {
